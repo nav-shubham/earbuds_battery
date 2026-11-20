@@ -27,12 +27,13 @@ from typing import Any, Dict, List, Optional
 try:
     import winrt.windows.devices.bluetooth as bt
     import winrt.windows.devices.bluetooth.rfcomm as rfcomm
+    import winrt.windows.devices.enumeration as de
     import winrt.windows.networking.sockets as sockets
     import winrt.windows.storage.streams as streams
 except ImportError:
     print("\n[!] Missing required WinRT dependencies.")
     print("Please install them using uv or pip:")
-    print("    uv pip install winrt-windows-devices-bluetooth winrt-windows-devices-bluetooth-rfcomm winrt-windows-networking-sockets winrt-windows-storage-streams\n")
+    print("    uv pip install winrt-windows-devices-bluetooth winrt-windows-devices-bluetooth-rfcomm winrt-windows-devices-enumeration winrt-windows-networking-sockets winrt-windows-storage-streams\n")
     sys.exit(1)
 
 
@@ -56,8 +57,39 @@ PACKET_BATTERY_QUERY = bytes.fromhex("AA 07 00 00 06 01 25 00 00")
 # DEVICE DISCOVERY & FALLBACK QUERIES
 # =============================================================================
 
-def get_paired_bluetooth_devices() -> List[Dict[str, Any]]:
-    """Enumerate paired Bluetooth devices using PowerShell PnP query."""
+async def get_paired_bluetooth_devices_winrt() -> List[Dict[str, Any]]:
+    """Enumerate paired Bluetooth devices using fast native WinRT APIs."""
+    devices = []
+    try:
+        selector = bt.BluetoothDevice.get_device_selector()
+        dev_infos = await de.DeviceInformation.find_all_async_aqs_filter(selector)
+        for d in dev_infos:
+            try:
+                bdev = await bt.BluetoothDevice.from_id_async(d.id)
+                if not bdev:
+                    continue
+                mac_int = bdev.bluetooth_address
+                if not mac_int:
+                    continue
+                mac_hex = f"{mac_int:012X}"
+                mac_str = ":".join(mac_hex[i : i + 2] for i in range(0, 12, 2))
+                is_connected = (bdev.connection_status == bt.BluetoothConnectionStatus.CONNECTED)
+                devices.append({
+                    "name": bdev.name or d.name or "Unknown Bluetooth Device",
+                    "mac": mac_str,
+                    "mac_int": mac_int,
+                    "status": "OK" if is_connected else "Disconnected",
+                    "instance_id": d.id,
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return devices
+
+
+def get_paired_bluetooth_devices_powershell() -> List[Dict[str, Any]]:
+    """Enumerate paired Bluetooth devices using PowerShell PnP query (fallback)."""
     ps_cmd = (
         'Get-PnpDevice -Class Bluetooth | '
         'Where-Object { $_.InstanceId -like "BTHENUM\\DEV_*" } | '
@@ -69,7 +101,7 @@ def get_paired_bluetooth_devices() -> List[Dict[str, Any]]:
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             text=True,
             errors="ignore",
-            timeout=5,
+            timeout=10,
         )
         if not out.strip():
             return []
@@ -99,11 +131,19 @@ def get_paired_bluetooth_devices() -> List[Dict[str, Any]]:
         return []
 
 
+async def get_paired_bluetooth_devices() -> List[Dict[str, Any]]:
+    """Get paired devices: tries fast WinRT first, falls back to PowerShell."""
+    devices = await get_paired_bluetooth_devices_winrt()
+    if devices:
+        return devices
+    return await asyncio.to_thread(get_paired_bluetooth_devices_powershell)
+
+
 def get_windows_system_battery(mac_raw: str) -> Optional[int]:
     """Retrieve Windows Hands-Free profile battery percentage from PnP properties."""
     mac_clean = mac_raw.replace(":", "").upper()
     ps_cmd = (
-        f'Get-PnpDevice | Where-Object {{ $_.InstanceId -like "*{mac_clean}*" }} | '
+        f'Get-PnpDevice -InstanceId "BTHENUM\\*" | Where-Object {{ $_.InstanceId -like "*{mac_clean}*" }} | '
         f'ForEach-Object {{ Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName "{WINDOWS_BATTERY_PKEY}" -ErrorAction SilentlyContinue }} | '
         f'Where-Object {{ $_.Data -ne $null }} | Select-Object -ExpandProperty Data -First 1'
     )
@@ -112,13 +152,42 @@ def get_windows_system_battery(mac_raw: str) -> Optional[int]:
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             text=True,
             errors="ignore",
-            timeout=4,
+            timeout=8,
         ).strip()
         if out.isdigit():
             return int(out)
     except Exception:
         pass
     return None
+
+
+def select_target_device(devices: List[Dict[str, Any]], address_filter: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Select the target Bluetooth device matching filter or heuristics."""
+    if not devices:
+        return None
+
+    if address_filter:
+        search_mac = address_filter.upper().replace("-", ":")
+        for dev in devices:
+            if dev["mac"] == search_mac:
+                return dev
+        return None
+
+    keywords = ["buds", "head", "oneplus", "nord", "oppo", "realme", "enco", "ear", "airpods"]
+    # 1. Connected device with matching keyword
+    for dev in devices:
+        if dev["status"] == "OK" and any(k in dev["name"].lower() for k in keywords):
+            return dev
+    # 2. Any connected device
+    for dev in devices:
+        if dev["status"] == "OK":
+            return dev
+    # 3. Any device with matching keyword
+    for dev in devices:
+        if any(k in dev["name"].lower() for k in keywords):
+            return dev
+    # 4. First available
+    return devices[0]
 
 
 # =============================================================================
@@ -174,6 +243,7 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
     Connect to the earbud's oppointeraction RFCOMM service, perform the
     authentication handshake, and retrieve left, right, and case battery.
     """
+    socket = None
     try:
         device = await bt.BluetoothDevice.from_bluetooth_address_async(mac_int)
         if not device:
@@ -190,9 +260,12 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
             return None
 
         socket = sockets.StreamSocket()
-        await socket.connect_async(
-            target_service.connection_host_name,
-            target_service.connection_service_name,
+        await asyncio.wait_for(
+            socket.connect_async(
+                target_service.connection_host_name,
+                target_service.connection_service_name,
+            ),
+            timeout=5.0,
         )
 
         writer = streams.DataWriter(socket.output_stream)
@@ -202,12 +275,12 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
         # 1. HELLO handshake
         writer.write_bytes(PACKET_HELLO)
         await writer.store_async()
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.4)
 
         # 2. REGISTER authentication
         writer.write_bytes(PACKET_REGISTER)
         await writer.store_async()
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.4)
 
         # 3. BATTERY QUERY
         writer.write_bytes(PACKET_BATTERY_QUERY)
@@ -215,9 +288,9 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
 
         # Listen for battery packet with timeout
         battery_data = None
-        for _ in range(6):
+        for _ in range(8):
             try:
-                loaded = await reader.load_async(1024)
+                loaded = await asyncio.wait_for(reader.load_async(1024), timeout=0.8)
                 if loaded > 0:
                     data = [reader.read_byte() for _ in range(loaded)]
                     res = parse_opo_battery_payload(data)
@@ -225,14 +298,19 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
                         battery_data = res
                         break
             except Exception:
-                break
-            await asyncio.sleep(0.4)
+                pass
+            await asyncio.sleep(0.2)
 
-        socket.close()
         return battery_data
 
     except Exception:
         return None
+    finally:
+        if socket:
+            try:
+                socket.close()
+            except Exception:
+                pass
 
 
 # =============================================================================
@@ -266,11 +344,25 @@ async def fetch_device_battery(device: Dict[str, Any]) -> Dict[str, Any]:
         if "case" in heymelody_res:
             result["case"] = heymelody_res["case"]
 
-    # 2. Query Windows Hands-Free profile battery
-    sys_bat = get_windows_system_battery(mac_str)
+    # 2. Query Windows Hands-Free profile battery concurrently in thread
+    sys_bat = await asyncio.to_thread(get_windows_system_battery, mac_str)
     result["system_battery"] = sys_bat
 
     return result
+
+
+def is_battery_data_valid(data: Dict[str, Any]) -> bool:
+    """Check if the battery report contains valid readings."""
+    if not data:
+        return False
+    if data.get("protocol") == "heymelody":
+        for part in ("left", "right", "case"):
+            comp = data.get(part)
+            if comp and comp.get("percent") is not None:
+                return True
+        return data.get("system_battery") is not None
+    else:
+        return data.get("system_battery") is not None
 
 
 if sys.platform == "win32":
@@ -289,7 +381,6 @@ def render_bar(percent: Optional[int], charging: bool = False, width: int = 15) 
     bar = "#" * filled_len + "-" * (width - filled_len)
     chg_icon = " [Charging]" if charging else ""
     return f"[{bar}] {percent:>3}%{chg_icon}"
-
 
 
 def display_battery_report(data: Dict[str, Any]):
@@ -367,6 +458,18 @@ def parse_args():
         help="Refresh interval in seconds for --watch mode (default: 5).",
     )
     parser.add_argument(
+        "-r", "--retries",
+        type=int,
+        default=10,
+        help="Maximum retry attempts if connection or battery query fails (default: 10).",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=1.0,
+        help="Delay in seconds between retry attempts (default: 1.0).",
+    )
+    parser.add_argument(
         "-j", "--json",
         action="store_true",
         help="Output raw JSON format.",
@@ -383,8 +486,8 @@ async def main():
     args = parse_args()
 
     # 1. List devices mode
-    devices = get_paired_bluetooth_devices()
     if args.list:
+        devices = await get_paired_bluetooth_devices()
         print("\nPaired Bluetooth Devices:")
         print("-" * 55)
         for dev in devices:
@@ -392,44 +495,104 @@ async def main():
         print("-" * 55 + "\n")
         return
 
-    if not devices:
-        print("[!] No paired Bluetooth audio devices found.")
+    max_retries = max(1, args.retries)
+    retry_delay = max(0.1, args.retry_delay)
+
+    # 2. Single query mode with auto-retry
+    if not args.watch:
+        last_data = None
+        last_err = ""
+
+        for attempt in range(1, max_retries + 1):
+            if not args.json and max_retries > 1:
+                print(f"[*] Querying battery status (attempt {attempt}/{max_retries})...")
+            elif args.json and max_retries > 1:
+                sys.stderr.write(f"[*] Querying battery status (attempt {attempt}/{max_retries})...\n")
+                sys.stderr.flush()
+
+            devices = await get_paired_bluetooth_devices()
+            if not devices:
+                last_err = "No paired Bluetooth audio devices found."
+                if attempt < max_retries:
+                    msg = f"    [-] {last_err} Retrying in {retry_delay:.1f}s...\n"
+                    if not args.json:
+                        sys.stdout.write(msg)
+                        sys.stdout.flush()
+                    else:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    await asyncio.sleep(retry_delay)
+                continue
+
+            target_dev = select_target_device(devices, args.address)
+            if not target_dev:
+                last_err = (
+                    f"Device with MAC address '{args.address}' not found in paired devices."
+                    if args.address else "No suitable Bluetooth device found."
+                )
+                if attempt < max_retries:
+                    msg = f"    [-] {last_err} Retrying in {retry_delay:.1f}s...\n"
+                    if not args.json:
+                        sys.stdout.write(msg)
+                        sys.stdout.flush()
+                    else:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    await asyncio.sleep(retry_delay)
+                continue
+
+            data = await fetch_device_battery(target_dev)
+            last_data = data
+
+            if is_battery_data_valid(data):
+                if args.json:
+                    print(json.dumps(data, indent=2))
+                else:
+                    display_battery_report(data)
+                return
+
+            last_err = f"No battery readings returned by {target_dev['name']}."
+            if attempt < max_retries:
+                msg = f"    [-] {last_err} Retrying in {retry_delay:.1f}s...\n"
+                if not args.json:
+                    sys.stdout.write(msg)
+                    sys.stdout.flush()
+                else:
+                    sys.stderr.write(msg)
+                    sys.stderr.flush()
+                await asyncio.sleep(retry_delay)
+
+        # All retries exhausted
+        if args.json:
+            print(json.dumps(last_data or {"error": last_err}, indent=2))
+        else:
+            if last_data:
+                display_battery_report(last_data)
+            print(f"[!] Failed to retrieve battery information after {max_retries} attempts.")
+            print(f"    Reason: {last_err}")
+            print("    Tips:")
+            print("    1. Ensure earbuds are taken out of the case or case lid is open.")
+            print("    2. Check that the earbuds are connected in Windows Settings -> Bluetooth.")
         sys.exit(1)
 
-    # 2. Select target device
-    target_dev = None
-    if args.address:
-        search_mac = args.address.upper().replace("-", ":")
-        for dev in devices:
-            if dev["mac"] == search_mac:
-                target_dev = dev
-                break
-        if not target_dev:
-            print(f"[!] Device with MAC address '{args.address}' not found in paired devices.")
-            sys.exit(1)
+    # 3. Watch mode
     else:
-        # Prioritize active device with "OK" status or containing "Buds" / "Head"
-        for dev in devices:
-            if dev["status"] == "OK" and ("buds" in dev["name"].lower() or "head" in dev["name"].lower() or "oneplus" in dev["name"].lower()):
-                target_dev = dev
-                break
-        if not target_dev:
-            # Fallback to first OK device
-            for dev in devices:
-                if dev["status"] == "OK":
-                    target_dev = dev
-                    break
-        if not target_dev:
-            target_dev = devices[0]
+        devices = await get_paired_bluetooth_devices()
+        target_dev = select_target_device(devices, args.address) if devices else None
 
-    # 3. Single Query or Watch loop
-    if not args.watch:
-        data = await fetch_device_battery(target_dev)
-        if args.json:
-            print(json.dumps(data, indent=2))
-        else:
-            display_battery_report(data)
-    else:
+        for attempt in range(1, max_retries + 1):
+            if target_dev:
+                break
+            if not args.json:
+                print(f"[*] Locating Bluetooth device (attempt {attempt}/{max_retries})...")
+            await asyncio.sleep(retry_delay)
+            devices = await get_paired_bluetooth_devices()
+            target_dev = select_target_device(devices, args.address) if devices else None
+
+        if not target_dev:
+            print("[!] Could not find target Bluetooth device.")
+            sys.exit(1)
+
         print(f"[*] Starting live monitor for {target_dev['name']} (Press Ctrl+C to stop)...")
         try:
             while True:
