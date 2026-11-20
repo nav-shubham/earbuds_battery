@@ -196,7 +196,8 @@ def select_target_device(devices: List[Dict[str, Any]], address_filter: Optional
 
 def parse_opo_battery_payload(data: List[int]) -> Dict[str, Dict[str, Any]]:
     """
-    Parse OPOv1 category 0x06 (Battery) response packet.
+    Search for and parse OPOv1 category 0x06 (Battery) response packet in data stream.
+    Each OPO packet begins with 0xAA. Category is at offset 4 of the packet.
     Payload format:
       [0..3] Header
       [4] Category = 0x06
@@ -209,33 +210,41 @@ def parse_opo_battery_payload(data: List[int]) -> Dict[str, Dict[str, Any]]:
         Component 0x03: Charging Case
         Battery Byte: bit 7 (0x80) = charging flag; bits 0-6 = percentage (0-100)
     """
-    if len(data) < 11 or data[4] != 0x06:
+    if not data or len(data) < 11:
         return {}
 
-    parsed = {}
-    component_names = {
-        1: "left",
-        2: "right",
-        3: "case",
-    }
+    # Scan for 0xAA packet header
+    for start in range(len(data) - 10):
+        if data[start] != 0xAA or data[start + 4] != 0x06:
+            continue
 
-    idx = 11
-    while idx + 1 < len(data):
-        comp_id = data[idx]
-        val = data[idx + 1]
+        parsed = {}
+        component_names = {
+            1: "left",
+            2: "right",
+            3: "case",
+        }
 
-        charging = bool(val & 0x80)
-        percent = val & 0x7F if val > 100 else val
+        idx = start + 11
+        while idx + 1 < len(data):
+            comp_id = data[idx]
+            val = data[idx + 1]
 
-        if comp_id in component_names:
-            key = component_names[comp_id]
-            parsed[key] = {
-                "percent": percent,
-                "charging": charging,
-            }
-        idx += 2
+            charging = bool(val & 0x80)
+            percent = val & 0x7F if val > 100 else val
 
-    return parsed
+            if comp_id in component_names:
+                key = component_names[comp_id]
+                parsed[key] = {
+                    "percent": percent,
+                    "charging": charging,
+                }
+            idx += 2
+
+        if parsed:
+            return parsed
+
+    return {}
 
 
 async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
@@ -286,22 +295,21 @@ async def query_heymelody_battery(mac_int: int) -> Optional[Dict[str, Any]]:
         writer.write_bytes(PACKET_BATTERY_QUERY)
         await writer.store_async()
 
-        # Listen for battery packet with timeout
-        battery_data = None
-        for _ in range(8):
+        # Listen for response packets and accumulate stream
+        accumulated: List[int] = []
+        for _ in range(10):
             try:
                 loaded = await asyncio.wait_for(reader.load_async(1024), timeout=0.8)
                 if loaded > 0:
-                    data = [reader.read_byte() for _ in range(loaded)]
-                    res = parse_opo_battery_payload(data)
+                    accumulated.extend(reader.read_byte() for _ in range(loaded))
+                    res = parse_opo_battery_payload(accumulated)
                     if res:
-                        battery_data = res
-                        break
+                        return res
             except Exception:
                 pass
             await asyncio.sleep(0.2)
 
-        return battery_data
+        return None
 
     except Exception:
         return None
@@ -351,7 +359,7 @@ async def fetch_device_battery(device: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def is_battery_data_valid(data: Dict[str, Any]) -> bool:
+def is_battery_data_valid(data: Dict[str, Any], is_final_attempt: bool = False) -> bool:
     """Check if the battery report contains valid readings."""
     if not data:
         return False
@@ -362,6 +370,12 @@ def is_battery_data_valid(data: Dict[str, Any]) -> bool:
                 return True
         return data.get("system_battery") is not None
     else:
+        # If this is a TWS device (e.g., OnePlus Nord Buds, Oppo Enco, Realme)
+        # and we still have retry attempts remaining, don't settle for generic Windows battery early.
+        name = (data.get("device_name") or "").lower()
+        is_tws_target = any(k in name for k in ("buds", "nord", "oppo", "realme", "enco", "oneplus"))
+        if is_tws_target and not is_final_attempt:
+            return False
         return data.get("system_battery") is not None
 
 
@@ -544,7 +558,7 @@ async def main():
             data = await fetch_device_battery(target_dev)
             last_data = data
 
-            if is_battery_data_valid(data):
+            if is_battery_data_valid(data, is_final_attempt=(attempt == max_retries)):
                 if args.json:
                     print(json.dumps(data, indent=2))
                 else:
