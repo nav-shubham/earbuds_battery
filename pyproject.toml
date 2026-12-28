@@ -4,11 +4,11 @@ version = "1.0.0"
 description = "Windows Bluetooth Earbuds Battery Monitor (Left, Right, Case & General)"
 requires-python = ">=3.10"
 dependencies = [
-    "winrt-windows-devices-bluetooth>=3.2.1",
-    "winrt-windows-devices-bluetooth-rfcomm>=3.2.1",
-    "winrt-windows-devices-enumeration>=3.2.1",
-    "winrt-windows-networking>=3.2.1",
-    "winrt-windows-networking-sockets>=3.2.1",
-    "winrt-windows-storage-streams>=3.2.1",
+    "winrt-windows-devices-bluetooth>=3.2.1; sys_platform == 'win32'",
+    "winrt-windows-devices-bluetooth-rfcomm>=3.2.1; sys_platform == 'win32'",
+    "winrt-windows-devices-enumeration>=3.2.1; sys_platform == 'win32'",
+    "winrt-windows-networking>=3.2.1; sys_platform == 'win32'",
+    "winrt-windows-networking-sockets>=3.2.1; sys_platform == 'win32'",
+    "winrt-windows-storage-streams>=3.2.1; sys_platform == 'win32'",
     "bleak>=3.0.2",
 ]
