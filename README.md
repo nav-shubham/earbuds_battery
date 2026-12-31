@@ -1,3 +1,5 @@
+> **Archived.** Replaced by the Rust version: [nav-shubham/earbuds-battery-rs](https://github.com/nav-shubham/earbuds-battery-rs).
+
 # Bluetooth Earbud Battery Monitor (Windows)
 
 A high-performance Python application built with `uv` that retrieves real-time battery percentages for Bluetooth earbuds:
